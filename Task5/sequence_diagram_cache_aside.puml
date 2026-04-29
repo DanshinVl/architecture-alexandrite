@@ -1,0 +1,40 @@
+@startuml
+title Cache-Aside для списка заказов MES
+
+actor Operator
+participant "MES UI" as MES_UI
+participant "MES API" as MES_API
+database "Redis Cache" as Redis
+database "MES DB" as MES_DB
+queue "RabbitMQ" as RabbitMQ
+
+Operator -> MES_UI: Открывает список заказов
+MES_UI -> MES_API: GET /orders?status=MANUFACTURING_APPROVED&page=1
+MES_API -> Redis: GET mes:orders:list:workqueue:first_page
+
+alt Cache hit
+    Redis --> MES_API: Cached order cards
+    MES_API --> MES_UI: 200 OK, список заказов
+else Cache miss
+    Redis --> MES_API: Empty
+    MES_API -> MES_DB: SELECT orders by status, sort, limit
+    MES_DB --> MES_API: Order cards
+    MES_API -> Redis: SET key, TTL 15-30 sec
+    MES_API --> MES_UI: 200 OK, список заказов
+end
+
+Operator -> MES_UI: Берет заказ в работу
+MES_UI -> MES_API: PATCH /orders/{order_id}/start
+MES_API -> MES_DB: UPDATE status if current status is MANUFACTURING_APPROVED
+
+alt Update succeeded
+    MES_DB --> MES_API: 1 row updated
+    MES_API -> Redis: DEL affected list and counter keys
+    MES_API -> RabbitMQ: Publish OrderStatusChanged
+    MES_API --> MES_UI: 200 OK, заказ взят в работу
+else Order already changed
+    MES_DB --> MES_API: 0 rows updated
+    MES_API --> MES_UI: 409 Conflict, заказ уже недоступен
+end
+
+@enduml
